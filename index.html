@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>تحويل المانيفست إلى Excel</title>
+<title>تحويل المانيفست إلى Excel (نسخة سريعة)</title>
 <style>
   :root { --bg:#f6f7f9; --card:#fff; --text:#1c1f24; --muted:#6b7280; --accent:#2563eb; --border:#d9dde3; --ok:#15803d; --err:#b91c1c; }
   @media (prefers-color-scheme: dark) {
@@ -18,9 +18,9 @@
   #drop { border:2px dashed var(--border); border-radius:10px; padding:36px 16px; text-align:center; cursor:pointer; transition:.15s; }
   #drop.over, #drop:hover { border-color:var(--accent); }
   #drop.disabled { opacity:.5; pointer-events:none; }
-  #status { margin-top:16px; font-size:.92rem; min-height:1.4em; }
-  .ok { color:var(--ok); } .err { color:var(--err); white-space:pre-wrap; direction:ltr; text-align:left; font-size:.8rem; }
-  button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:10px 18px; font-size:1rem; cursor:pointer; margin-top:12px; }
+  #status { margin-top:16px; font-size:.92rem; min-height:1.4em; white-space:pre-wrap; }
+  .ok { color:var(--ok); } .err { color:var(--err); direction:ltr; text-align:left; font-size:.8rem; }
+  .btn { display:inline-block; background:var(--accent); color:#fff; border-radius:8px; padding:10px 18px; font-size:1rem; margin-top:12px; text-decoration:none; }
   progress { width:100%; margin-top:10px; }
   .note { color:var(--muted); font-size:.8rem; margin-top:16px; }
 </style>
@@ -35,43 +35,92 @@
       <div id="dropText">جاري تجهيز البرنامج (أول مرة بياخد حوالي نص دقيقة)...</div>
       <input id="file" type="file" accept="application/pdf" hidden>
     </div>
-    <progress id="prog" style="display:none"></progress>
+    <progress id="prog" style="display:none" max="100"></progress>
     <div id="status"></div>
     <div id="dl"></div>
   </div>
-  <p class="note">لازم الـ PDF يكون فيه نص حقيقي (مش صورة ممسوحة).</p>
+  <p class="note">لازم الـ PDF يكون فيه نص حقيقي (مش صورة ممسوحة). لازم manifest_to_excel.py يكون جنب الصفحة على السيرفر.</p>
 </main>
 
-<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+<!-- كود الـ Worker (بيشتغل في خيط منفصل) -->
+<script id="workerjs" type="text/plain">
+let py;
+const post = (type, extra = {}) => postMessage({ type, ...extra });
+onmessage = async ({ data: m }) => {
+  try {
+    if (m.cmd === "init") {
+      importScripts(m.pyUrl);
+      post("status", { text: "تحميل Pyodide" });
+      py = await loadPyodide({ indexURL: m.indexURL });
+      post("status", { text: "تحميل المكتبات" });
+      await py.loadPackage(["micropip", "pillow", "cryptography"]);
+      post("status", { text: "تثبيت openpyxl و pdfplumber" });
+      await py.runPythonAsync(`
+import micropip, sys
+from unittest.mock import MagicMock
+await micropip.install("openpyxl")
+await micropip.install(["charset-normalizer", "pdfminer.six", "pdfplumber"], deps=False)
+for name in ["pandas", "pypdfium2", "pypdfium2.raw", "pypdfium2._helpers", "pypdfium2._helpers.page", "pypdfium2._helpers.bitmap"]:
+    sys.modules.setdefault(name, MagicMock())
+`);
+      py.FS.writeFile("manifest_to_excel.py", m.src);
+      await py.runPythonAsync("import manifest_to_excel as M");
+      post("done");
+    } else if (m.cmd === "open") {
+      py.FS.writeFile("/tmp/in.pdf", new Uint8Array(m.buf));
+      post("done", { pages: py.runPython("M.open_pdf('/tmp/in.pdf')") });
+    } else if (m.cmd === "chunk") {
+      post("done", { json: py.runPython(`M.process(${m.a}, ${m.b})`) });
+    } else if (m.cmd === "finish") {
+      py.globals.set("parts_json", m.parts);
+      const stats = py.runPython("M.finish(parts_json)");
+      const u8 = py.FS.readFile("/tmp/out.xlsx");
+      const buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+      postMessage({ type: "done", stats, buf }, [buf]);
+    }
+  } catch (e) {
+    post("error", { message: String(e && e.message || e) });
+  }
+};
+</script>
+
 <script>
+// ===== إعدادات =====
+const MAX_WORKERS = 4;     // قلّلها لو الجهاز ضعيف أو الرامات قليلة
+const CHUNK_PAGES = 10;    // عدد الصفحات في كل دفعة
+const PYODIDE_BASE = "https://cdn.jsdelivr.net/pyodide/v0.26.4/full/";
+
 const $ = id => document.getElementById(id);
-const status = (msg, cls="") => { $("status").className = cls; $("status").textContent = msg; };
-let pyodide = null;
+const status = (msg, cls = "") => { $("status").className = cls; $("status").textContent = msg; };
+
+const workerUrl = URL.createObjectURL(new Blob([$("workerjs").textContent], { type: "text/javascript" }));
+
+class PyWorker {
+  constructor(onStatus) {
+    this.w = new Worker(workerUrl);
+    this.onStatus = onStatus;
+  }
+  call(msg) {
+    return new Promise((resolve, reject) => {
+      this.w.onmessage = e => {
+        const d = e.data;
+        if (d.type === "status") this.onStatus?.(d.text);
+        else if (d.type === "error") reject(new Error(d.message));
+        else resolve(d);
+      };
+      this.w.onerror = e => reject(new Error(e.message || "Worker error"));
+      this.w.postMessage(msg);
+    });
+  }
+}
+
+let workers = [];
 let step = "";
 
 async function init() {
   try {
     $("prog").style.display = "block";
-    step = "تحميل Pyodide";
-    pyodide = await loadPyodide();
-    status("بحمّل المكتبات...");
-    step = "تحميل pandas / pillow / cryptography";
-    await pyodide.loadPackage(["micropip", "pandas", "pillow", "cryptography"]);
-    step = "تثبيت openpyxl و pdfplumber من PyPI";
-    await pyodide.runPythonAsync(`
-import micropip
-await micropip.install("openpyxl")
-await micropip.install(["charset-normalizer", "pdfminer.six", "pdfplumber"], deps=False)
-`);
-
-    // pypdfium2 بتستخدمها pdfplumber لرسم الصور بس، ومش محتاجينها هنا
-    await pyodide.runPythonAsync(`
-import sys
-from unittest.mock import MagicMock
-for m in ["pypdfium2", "pypdfium2.raw", "pypdfium2._helpers", "pypdfium2._helpers.page", "pypdfium2._helpers.bitmap"]:
-    sys.modules.setdefault(m, MagicMock())
-`);
-
+    $("prog").removeAttribute("value");
     step = "تحميل ملف manifest_to_excel.py من الموقع";
     let src = null, errs = [];
     for (const name of ["manifest_to_excel.txt", "manifest_to_excel.py"]) {
@@ -82,62 +131,68 @@ for m in ["pypdfium2", "pypdfium2.raw", "pypdfium2._helpers", "pypdfium2._helper
       } catch (e) { errs.push(name + " (" + e.message + ")"); }
     }
     if (src === null) throw new Error("مش قادر أحمّل السكريبت: " + errs.join("، "));
-    step = "تشغيل السكريبت";
-    pyodide.FS.writeFile("manifest_to_excel.py", src);
-    await pyodide.runPythonAsync(`
-import io
-import pandas as pd
-from pyodide.ffi import to_js
-import manifest_to_excel as M
 
-def convert(data):
-    blocks = M.read_blocks(io.BytesIO(bytes(data)))
-    if not blocks:
-        raise ValueError("ما لقيتش بوالص في الملف. اتأكد إنه PDF بنص حقيقي.")
-    summaries, details = [], []
-    for b in blocks:
-        s, d = M.parse_block(b)
-        summaries.append(s)
-        details.extend(d)
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        pd.DataFrame(summaries).to_excel(xw, sheet_name="Manifest", index=False)
-        pd.DataFrame(details).to_excel(xw, sheet_name="Containers", index=False)
-        for ws in xw.book.worksheets:
-            for col in ws.columns:
-                w = max(len(str(c.value or "")) for c in col)
-                ws.column_dimensions[col[0].column_letter].width = min(w + 2, 60)
-    return to_js(buf.getvalue()), len(summaries), len(details)
-`);
+    const n = Math.max(1, Math.min(MAX_WORKERS, (navigator.hardwareConcurrency || 2) - 1));
+    workers = Array.from({ length: n }, (_, i) => new PyWorker(i === 0 ? t => { step = t; status(t + "..."); } : null));
+    await Promise.all(workers.map(w => w.call({
+      cmd: "init", pyUrl: PYODIDE_BASE + "pyodide.js", indexURL: PYODIDE_BASE, src
+    })));
     $("prog").style.display = "none";
     $("drop").classList.remove("disabled");
     $("dropText").textContent = "اضغط هنا أو اسحب ملف الـ PDF";
-    status("");
+    status("جاهز (" + n + " معالج بالتوازي)");
   } catch (e) {
     $("prog").style.display = "none";
-    status("فشل في خطوة: " + step + "\n" + e, "err");
+    status("فشل في خطوة: " + step + "\n" + e.message, "err");
   }
 }
 
 async function handle(file) {
-  if (!file || !pyodide) return;
+  if (!file || !workers.length) return;
   $("dl").innerHTML = "";
   $("drop").classList.add("disabled");
   $("prog").style.display = "block";
-  status("جاري الاستخراج: " + file.name);
+  $("prog").value = 0;
+  const t0 = performance.now();
   try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    pyodide.globals.set("pdf_data", bytes);
-    const res = await pyodide.runPythonAsync("convert(pdf_data.to_py())");
-    const [xlsx, nBL, nCont] = res.toJs();
-    res.destroy?.();
-    const blob = new Blob([xlsx], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    status("بقرا الملف: " + file.name);
+    const buf = await file.arrayBuffer();
+    const opened = await Promise.all(workers.map(w => w.call({ cmd: "open", buf: buf.slice(0) })));
+    const pages = opened[0].pages;
+
+    const chunks = [];
+    for (let a = 0; a < pages; a += CHUNK_PAGES) chunks.push([a, Math.min(a + CHUNK_PAGES, pages)]);
+    const parts = new Array(chunks.length);
+    let next = 0, donePages = 0;
+    const tick = () => {
+      const sec = Math.round((performance.now() - t0) / 1000);
+      $("prog").value = (donePages / pages) * 100;
+      status(`جاري الاستخراج: ${donePages} / ${pages} صفحة (${sec} ثانية)`);
+    };
+    tick();
+    await Promise.all(workers.map(async w => {
+      while (next < chunks.length) {
+        const i = next++;
+        const [a, b] = chunks[i];
+        parts[i] = (await w.call({ cmd: "chunk", a, b })).json;
+        donePages += b - a;
+        tick();
+      }
+    }));
+
+    status("بجمّع النتايج وبكتب ملف Excel...");
+    $("prog").removeAttribute("value");
+    const res = await workers[0].call({ cmd: "finish", parts: JSON.stringify(parts) });
+    const [nBL, nCont, nErr] = JSON.parse(res.stats);
+    const blob = new Blob([res.buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
     const url = URL.createObjectURL(blob);
     const name = file.name.replace(/\.pdf$/i, "") + ".xlsx";
-    status(`تم: ${nBL} بوليصة، ${nCont} حاوية`, "ok");
-    $("dl").innerHTML = `<a href="${url}" download="${name}"><button>⬇️ تحميل ${name}</button></a>`;
+    const sec = Math.round((performance.now() - t0) / 1000);
+    status(`تم: ${nBL} بوليصة، ${nCont} حاوية، ${pages} صفحة في ${sec} ثانية` +
+           (nErr ? `\n⚠️ ${nErr} بوليصة فشلت (شوف شيت Errors)` : ""), nErr ? "" : "ok");
+    $("dl").innerHTML = `<a class="btn" href="${url}" download="${name}">⬇️ تحميل ${name}</a>`;
   } catch (e) {
-    status(String(e), "err");
+    status(e.message, "err");
   } finally {
     $("prog").style.display = "none";
     $("drop").classList.remove("disabled");
@@ -146,7 +201,7 @@ async function handle(file) {
 
 const drop = $("drop"), input = $("file");
 drop.addEventListener("click", () => input.click());
-input.addEventListener("change", () => handle(input.files[0]));
+input.addEventListener("change", () => { handle(input.files[0]); input.value = ""; });
 drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("over"); });
 drop.addEventListener("dragleave", () => drop.classList.remove("over"));
 drop.addEventListener("drop", e => { e.preventDefault(); drop.classList.remove("over"); handle(e.dataTransfer.files[0]); });
