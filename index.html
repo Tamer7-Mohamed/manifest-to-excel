@@ -63,6 +63,7 @@ await micropip.install(["charset-normalizer", "pdfminer.six", "pdfplumber"], dep
 for name in ["pandas", "pypdfium2", "pypdfium2.raw", "pypdfium2._helpers", "pypdfium2._helpers.page", "pypdfium2._helpers.bitmap"]:
     sys.modules.setdefault(name, MagicMock())
 `);
+      post("status", { text: "تحميل السكريبت" });
       py.FS.writeFile("manifest_to_excel.py", m.src);
       await py.runPythonAsync("import manifest_to_excel as M");
       post("done");
