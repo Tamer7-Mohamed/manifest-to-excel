@@ -1,16 +1,5 @@
 
-@@ -1,551 +1 @@
-#!/usr/bin/env python3
-"""
-استخراج بيانات المانيفست من PDF (نص حقيقي) إلى Excel، صف لكل بوليصة.
 
-التثبيت (مرة واحدة):
-    pip install pdfplumber pandas openpyxl
-الاستخدام:
-    python manifest_to_excel.py file.pdf              -> file.xlsx
-    python manifest_to_excel.py file.pdf out.xlsx
-    python manifest_to_excel.py file.pdf --raw        -> يطبع النص الخام للتشخيص
-"""
 import json
 import re
 import sys
@@ -21,13 +10,8 @@ import pdfplumber
 from openpyxl import Workbook
 from openpyxl.styles import Font
 
-# ===== للتشغيل من VS Code: اكتب مسار الـ PDF هنا (بين علامتي التنصيص) واضغط Run =====
-# مثال: PDF_PATH = r"C:\Users\FORMAT\Desktop\CAMN0001_605702373.pdf"
-# لو سيبته فاضي هتفتحلك نافذة تختار منها الملف.
 PDF_PATH = r""
-# ===================================================================================
-
-BL_RE = re.compile(r"^\s*([A-Z0-9]{8,})\s+(BL|SWB)\b")  # BL أو SWB (Sea Waybill)
+BL_RE = re.compile(r"^\s*([A-Z0-9]{8,})\s+(BL|SWB)\b") 
 STOP = re.compile(r"^\s*(SHIPPER|CONSIGNEE|NOTIFY|PLACE OF)")
 CONT_RE = re.compile(r"([A-Z]{4})\s?(\d{7})\s*\((\w+)\)")
 num = lambda s: float(s.replace(",", "") or 0)
